@@ -1,6 +1,7 @@
 import express from 'express';
 import { fileURLToPath } from 'url';
 import { dirname, join } from 'path';
+import { readFileSync, writeFileSync, existsSync } from 'fs';
 import { DiscordAccount } from './discord.mjs';
 import { GAME_LIBRARY, BADGE_CATALOG } from './games.mjs';
 
@@ -15,6 +16,55 @@ app.use('/static', express.static(join(__dirname, 'static')));
 
 const accounts = new Map();
 
+// ── PERSISTENCE — save/restore tokens across server restarts ──
+const TOKENS_FILE = join(__dirname, 'saved_tokens.json');
+
+function saveTokens() {
+  try {
+    const data = [];
+    for (const [token, acc] of accounts) {
+      if (acc.connected && acc.userInfo) {
+        data.push({ token, username: acc.userInfo.username });
+      }
+    }
+    writeFileSync(TOKENS_FILE, JSON.stringify(data, null, 2));
+  } catch {}
+}
+
+async function restoreTokens() {
+  if (!existsSync(TOKENS_FILE)) return;
+  try {
+    const data = JSON.parse(readFileSync(TOKENS_FILE, 'utf8'));
+    if (!Array.isArray(data) || data.length === 0) return;
+    console.log(`⚡ Restoring ${data.length} saved account(s)...`);
+    for (const { token } of data) {
+      if (!token || accounts.has(token)) continue;
+      try {
+        const acc = new DiscordAccount(token);
+        const user = await acc.connect();
+        accounts.set(token, acc);
+        console.log(`  ✅ Restored: ${user.username}`);
+      } catch (e) {
+        console.log(`  ❌ Failed to restore token: ${e.message}`);
+      }
+      await new Promise(r => setTimeout(r, 1500)); // stagger reconnects
+    }
+  } catch (e) {
+    console.log('⚠ Failed to restore tokens:', e.message);
+  }
+}
+
+// ── SELF-PING — keep Render awake 24/7 (prevents 15-min sleep) ─
+function startSelfPing() {
+  const selfUrl = process.env.RENDER_EXTERNAL_URL || `http://localhost:${PORT}`;
+  setInterval(async () => {
+    try {
+      await fetch(`${selfUrl}/api/status`);
+    } catch {}
+  }, 10 * 60 * 1000); // every 10 minutes
+  console.log(`💓 Self-ping active → ${selfUrl}/api/status (every 10 min)`);
+}
+
 // ── pages ──────────────────────────────────────────────────────
 app.get('/', (_r, res) => res.sendFile(join(__dirname, 'static', 'index.html')));
 
@@ -27,6 +77,7 @@ app.post('/api/connect', async (req, res) => {
     const acc = new DiscordAccount(token);
     const user = await acc.connect();
     accounts.set(token, acc);
+    saveTokens(); // persist for auto-restore on server restart
     res.json({ success: true, user });
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
@@ -34,6 +85,7 @@ app.post('/api/connect', async (req, res) => {
 app.post('/api/disconnect', async (req, res) => {
   const acc = accounts.get(req.body.token);
   if (acc) { await acc.disconnect(); accounts.delete(req.body.token); }
+  saveTokens(); // update saved list
   res.json({ success: true });
 });
 
@@ -1320,7 +1372,7 @@ app.get('/api/user-lookup', async (req, res) => {
 });
 
 // ── start ──────────────────────────────────────────────────────
-app.listen(PORT, () => {
+app.listen(PORT, async () => {
   console.log(`
   ╔═══════════════════════════════════════════════════╗
   ║   ⚡ Rio Service — Discord Automation Platform     ║
@@ -1329,4 +1381,7 @@ app.listen(PORT, () => {
   ║   المهام · الشارات · الفويس · البث · الجلسات      ║
   ╚═══════════════════════════════════════════════════╝
   `);
+  // Auto-restore saved accounts + keep Render awake 24/7
+  await restoreTokens();
+  startSelfPing();
 });
