@@ -83,6 +83,8 @@ class Gateway {
     this.readyData = null; // full READY payload — contains quests, guilds, user settings etc
     this._voicePinned = new Map();  // guildId -> { channelId, selfMute, selfDeaf }
     this._voiceWsMap = new Map();   // guildId -> { ws, hbTimer }
+    this._pinnedActivity = null;    // stored activity payload for restore on reconnect
+    this._activityRefreshTimer = null; // periodic activity refresh
   }
 
   connect() {
@@ -110,9 +112,18 @@ class Gateway {
       this.sessionId = m.d.session_id; this.connected = true;
       this.readyData = m.d; // save full READY payload for quests etc
       if (this._resolve) { this._resolve(m.d.user); this._resolve = null; }
+      // restore pinned activity after reconnect
+      if (this._pinnedActivity) {
+        setTimeout(() => {
+          if (this._pinnedActivity) {
+            const st = this._userStatus || 'online';
+            this._send(3, { since: st === 'idle' ? Date.now() : 0, activities: [this._pinnedActivity], status: st, afk: st === 'idle' });
+          }
+        }, 1500);
+      }
       // re-pin voice channels after reconnect
       for (const [gid, pin] of this._voicePinned) {
-        setTimeout(() => this.voiceConnect(gid, pin.channelId, pin.selfMute, pin.selfDeaf), 2000);
+        setTimeout(() => this.voiceConnect(gid, pin.channelId, pin.selfMute, pin.selfDeaf), 2500);
       }
     }
     // Voice state tracking — detect kicks and auto-rejoin
@@ -227,7 +238,7 @@ class Gateway {
       presence: {
         status: this._userStatus || 'online',
         since: 0,
-        activities: [],
+        activities: this._pinnedActivity ? [this._pinnedActivity] : [],
         afk: false,
       },
       compress: false,
@@ -290,9 +301,28 @@ class Gateway {
     this._send(3, { since: st === 'idle' ? Date.now() : 0, activities, status: st, afk: st === 'idle' });
   }
 
-  setMultiActivity(activities, status = null) {
+  setMultiActivity(activities, status = null, pin = false) {
     const st = status || this._userStatus || 'online';
     this._send(3, { since: st === 'idle' ? Date.now() : 0, activities, status: st, afk: st === 'idle' });
+    // pin = true means persist this activity through reconnects
+    if (pin && activities.length > 0) {
+      this._pinnedActivity = activities[0];
+      this._startActivityRefresh(activities[0], st);
+    }
+  }
+
+  // periodic activity refresh — re-sends every 4 min to prevent drift/loss
+  _startActivityRefresh(activity, status) {
+    this._stopActivityRefresh();
+    this._activityRefreshTimer = setInterval(() => {
+      if (this._pinnedActivity && this.ws?.readyState === WebSocket.OPEN) {
+        this._send(3, { since: 0, activities: [this._pinnedActivity], status: status || this._userStatus || 'online', afk: false });
+      }
+    }, 4 * 60 * 1000); // every 4 minutes
+  }
+
+  _stopActivityRefresh() {
+    if (this._activityRefreshTimer) { clearInterval(this._activityRefreshTimer); this._activityRefreshTimer = null; }
   }
 
   setStatus(status) {
@@ -334,10 +364,19 @@ class Gateway {
     });
   }
 
-  clearActivity() { this.currentGame = null; this.setActivity(null); }
+  clearActivity() {
+    this.currentGame = null;
+    this._pinnedActivity = null;
+    this._stopActivityRefresh();
+    this.setActivity(null);
+  }
 
   disconnect() {
-    this._dead = true; this._stopHB();
+    this._dead = true; this._stopHB(); this._stopActivityRefresh();
+    this._pinnedActivity = null;
+    this._voicePinned.clear();
+    for (const [, entry] of this._voiceWsMap) { if (entry.hbTimer) clearInterval(entry.hbTimer); try { entry.ws.close(); } catch {} }
+    this._voiceWsMap.clear();
     try { this.ws?.close(); } catch {}
   }
 }
@@ -830,20 +869,32 @@ export class DiscordAccount {
   // FAKE SESSIONS
   // ══════════════════════════════════════════════════════════════
 
-  async startSession(gameName, durationMin = 30, streaming = false) {
+  async startSession(gameName, durationMin = 0, streaming = false) {
     let game = GAME_LIBRARY.find(g => g.name.toLowerCase() === (gameName || '').toLowerCase());
     if (!game) game = { name: gameName || 'Custom Game', id: '' };
     this.gateway.setActivity(game, { streaming });
-    this._log(`🎮 جلسة ${streaming ? 'بث' : 'لعب'}: ${game.name} (${durationMin}د)`);
+    // Pin the activity for persistence through reconnects
+    const now = Date.now();
+    const actType = streaming ? 1 : (game.type || 0);
+    const pinActivity = { name: game.name, type: actType, timestamps: { start: now }, created_at: now };
+    if (game.id) pinActivity.application_id = game.id;
+    if (streaming || actType === 1) { pinActivity.url = 'https://www.twitch.tv/discord'; }
+    this.gateway._pinnedActivity = pinActivity;
+    this.gateway._startActivityRefresh(pinActivity, this.gateway._userStatus || 'online');
+
+    const durLabel = durationMin > 0 ? `${durationMin}د` : '∞ بلا حد';
+    this._log(`🎮 جلسة (مثبتة) ${streaming ? 'بث' : 'لعب'}: ${game.name} (${durLabel})`);
     if (this._sessionTimer) clearTimeout(this._sessionTimer);
-    this._sessionTimer = setTimeout(() => {
-      this.gateway.clearActivity();
-      this._log(`⏹ انتهت الجلسة: ${game.name}`);
-    }, durationMin * 60 * 1000);
-    return { success: true, game: game.name, streaming, duration_min: durationMin };
+    if (durationMin > 0) {
+      this._sessionTimer = setTimeout(() => {
+        this.gateway.clearActivity();
+        this._log(`⏹ انتهت الجلسة: ${game.name}`);
+      }, durationMin * 60 * 1000);
+    }
+    return { success: true, game: game.name, streaming, duration_min: durationMin, pinned: true };
   }
 
-  async startCustomSession(name, details, state, type = 0, durationMin = 60, status = null, imageUrl = null, elapsedMin = 0) {
+  async startCustomSession(name, details, state, type = 0, durationMin = 0, status = null, imageUrl = null, elapsedMin = 0) {
     const now = Date.now();
     // elapsed_min: fake how long the activity has been running (e.g. 180 = shows "3 hours elapsed")
     const startTime = elapsedMin > 0 ? now - (elapsedMin * 60 * 1000) : now;
@@ -862,17 +913,22 @@ export class DiscordAccount {
 
     // set user status if provided (online/idle/dnd/invisible)
     if (status) this.gateway._userStatus = status;
-    this.gateway.setMultiActivity([activity], status);
+    // pin=true: persist through reconnects + refresh every 4 min
+    this.gateway.setMultiActivity([activity], status, true);
     const statusNames = { online: 'متصل', idle: 'غائب', dnd: 'عدم الإزعاج', invisible: 'مخفي' };
-    this._log(`🎮 جلسة مخصصة: ${name} (${durationMin}د)${elapsedMin ? ' — ⏱ ' + elapsedMin + 'د مضت' : ''}${status ? ' — حالة: ' + (statusNames[status] || status) : ''}`);
+    const durLabel = durationMin > 0 ? `${durationMin}د` : '∞ بلا حد';
+    this._log(`🎮 جلسة مخصصة (مثبتة): ${name} (${durLabel})${elapsedMin ? ' — ⏱ ' + elapsedMin + 'د مضت' : ''}${status ? ' — حالة: ' + (statusNames[status] || status) : ''}`);
 
+    // duration=0 means INFINITE — only stops when user manually stops
     if (this._sessionTimer) clearTimeout(this._sessionTimer);
-    this._sessionTimer = setTimeout(() => {
-      this.gateway.clearActivity();
-      this._log(`⏹ انتهت الجلسة: ${name}`);
-    }, durationMin * 60 * 1000);
+    if (durationMin > 0) {
+      this._sessionTimer = setTimeout(() => {
+        this.gateway.clearActivity();
+        this._log(`⏹ انتهت الجلسة: ${name}`);
+      }, durationMin * 60 * 1000);
+    }
 
-    return { success: true, name, details, state, type, duration_min: durationMin, elapsed_min: elapsedMin };
+    return { success: true, name, details, state, type, duration_min: durationMin, elapsed_min: elapsedMin, pinned: true };
   }
 
   clearActivity() {
@@ -966,7 +1022,7 @@ export class DiscordAccount {
   // STREAMING BADGE (Nitro subscriber streamer badge)
   // ══════════════════════════════════════════════════════════════
 
-  async startStreamSession(gameName, durationMin = 60) {
+  async startStreamSession(gameName, durationMin = 0) {
     let game = GAME_LIBRARY.find(g => g.name.toLowerCase() === (gameName || '').toLowerCase());
     if (!game) game = { name: gameName || 'Streaming', id: '' };
 
@@ -980,17 +1036,21 @@ export class DiscordAccount {
       state: 'Live on Twitch', details: `Streaming ${game.name}`,
     };
     if (game.id) activity.application_id = game.id;
-    this.gateway.setMultiActivity([activity]);
+    // pin=true: persist through reconnects
+    this.gateway.setMultiActivity([activity], null, true);
 
-    this._log(`📡 بث مباشر: ${game.name} (${durationMin}د)`);
+    const durLabel = durationMin > 0 ? `${durationMin}د` : '∞ بلا حد';
+    this._log(`📡 بث مباشر (مثبت): ${game.name} (${durLabel})`);
 
     if (this._sessionTimer) clearTimeout(this._sessionTimer);
-    this._sessionTimer = setTimeout(() => {
-      this.gateway.clearActivity();
-      this._log(`⏹ انتهى البث: ${game.name}`);
-    }, durationMin * 60 * 1000);
+    if (durationMin > 0) {
+      this._sessionTimer = setTimeout(() => {
+        this.gateway.clearActivity();
+        this._log(`⏹ انتهى البث: ${game.name}`);
+      }, durationMin * 60 * 1000);
+    }
 
-    return { success: true, game: game.name, duration_min: durationMin };
+    return { success: true, game: game.name, duration_min: durationMin, pinned: true };
   }
 
   // Go Live — join voice channel + start stream for streaming badge
