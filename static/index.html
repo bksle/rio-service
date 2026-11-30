@@ -810,9 +810,15 @@ input::placeholder{color:var(--t4)}
         <div class="page-head">
           <a class="crumb" onclick="goPage('services')"><svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m12 19-7-7 7-7"/><path d="M19 12H5"/></svg> الرئيسية</a>
           <h1>حذف رسائل</h1>
-          <p class="sub">احذف رسائلك من اي قناة — يحذف بس رسائلك انت مو غيرك</p>
+          <p class="sub">احذف رسائلك من اي قناة أو محادثة خاصة — يحذف بس رسائلك انت مو غيرك</p>
         </div>
-        <div class="card">
+        <!-- tabs -->
+        <div class="brow" style="margin-bottom:14px">
+          <button class="btn btn-pri" id="purgeTabCh" onclick="switchPurgeTab('channel')" style="font-size:11px">قنوات</button>
+          <button class="btn btn-ghost" id="purgeTabDm" onclick="switchPurgeTab('dm')" style="font-size:11px">محادثات خاصة (DM)</button>
+        </div>
+        <!-- channel purge -->
+        <div class="card" id="purgeChannelCard">
           <div style="padding:10px;background:rgba(var(--amb-rgb),.05);border:1px solid rgba(var(--amb-rgb),.12);border-radius:var(--rad-sm);margin-bottom:14px;font-size:11px;color:var(--amb);line-height:1.6">
             يحذف رسائلك انت فقط — ما يمسح رسائل غيرك
           </div>
@@ -825,6 +831,25 @@ input::placeholder{color:var(--t4)}
             <button class="btn btn-r" onclick="startPurge()" id="purgeBtn">بدء الحذف</button>
           </div>
           <div id="purgeLog" style="margin-top:14px;max-height:200px;overflow-y:auto;font-size:11px;color:var(--t3)"></div>
+        </div>
+        <!-- DM purge -->
+        <div class="card" id="purgeDmCard" style="display:none">
+          <div style="padding:10px;background:rgba(var(--g-rgb),.05);border:1px solid rgba(var(--g-rgb),.12);border-radius:var(--rad-sm);margin-bottom:14px;font-size:11px;color:var(--g);line-height:1.6">
+            🔒 آمن — يحذف رسائلك انت فقط من الخاص. تأخير 1.5 ثانية بين كل رسالة عشان ما ينبند حسابك.
+          </div>
+          <div class="brow" style="margin-bottom:10px">
+            <button class="btn btn-ghost" onclick="loadDmChannels()" style="font-size:11px">🔄 تحميل المحادثات</button>
+          </div>
+          <div class="fg"><label>اختر المحادثة</label>
+            <select id="dmSelect" style="width:100%;padding:8px 12px;background:var(--bg2);border:1px solid var(--bdr2);border-radius:var(--rad-sm);color:var(--t);font-family:var(--font);font-size:12px">
+              <option value="">— حمّل المحادثات اولاً —</option>
+            </select>
+          </div>
+          <div class="fg"><label>عدد الرسائل</label><input type="number" id="dmPurgeCount" value="50" min="1" max="5000"></div>
+          <div class="brow" style="margin-top:10px">
+            <button class="btn btn-r" onclick="startDmPurge()" id="dmPurgeBtn">بدء حذف رسائلي من الخاص</button>
+          </div>
+          <div id="dmPurgeLog" style="margin-top:14px;max-height:200px;overflow-y:auto;font-size:11px;color:var(--t3)"></div>
         </div>
       </div>
 
@@ -1236,11 +1261,36 @@ async function checkToken(){
 }
 
 // ═══ MESSAGE PURGE ═══
+function switchPurgeTab(tab){
+  $('purgeChannelCard').style.display=tab==='channel'?'':'none';
+  $('purgeDmCard').style.display=tab==='dm'?'':'none';
+  $('purgeTabCh').className='btn '+(tab==='channel'?'btn-pri':'btn-ghost');
+  $('purgeTabDm').className='btn '+(tab==='dm'?'btn-pri':'btn-ghost');
+}
 function startPurge(){
   const tk=$('purgeToken').value.trim()||T;const ch=$('purgeChannel').value.trim();
   if(!tk||!ch){toast('ادخل التوكن وايدي القناة','error');return}
   if(!confirm('تبي تحذف رسائلك من هالقناة؟')){return}
   sseStream('/api/purge',{token:tk,channel_id:ch,count:+$('purgeCount').value||50},$('purgeLog'),$('purgeBtn'),'بدء الحذف');
+}
+async function loadDmChannels(){
+  if(!T){toast('لازم تربط حسابك اولا','error');return}
+  const sel=$('dmSelect');sel.innerHTML='<option value="">جاري التحميل...</option>';
+  const r=await api('GET','/api/dm-channels?token='+encodeURIComponent(T));
+  if(r.error){sel.innerHTML='<option value="">'+esc(r.error)+'</option>';return}
+  sel.innerHTML='<option value="">— اختر محادثة —</option>';
+  for(const c of r.channels){
+    const label=c.name+(c.type==='group'?' (قروب)':'');
+    sel.innerHTML+='<option value="'+c.id+'">'+esc(label)+' — '+c.id+'</option>';
+  }
+  toast(r.channels.length+' محادثة','success');
+}
+function startDmPurge(){
+  if(!T){toast('لازم تربط حسابك اولا','error');return}
+  const ch=$('dmSelect').value;
+  if(!ch){toast('اختر محادثة','error');return}
+  if(!confirm('تبي تحذف رسائلك من هالمحادثة الخاصة؟ (آمن — يحذف بس رسائلك)')){return}
+  sseStream('/api/purge-dm',{token:T,channel_id:ch,count:+$('dmPurgeCount').value||50},$('dmPurgeLog'),$('dmPurgeBtn'),'بدء حذف رسائلي من الخاص');
 }
 
 // ═══ FRIENDS ═══

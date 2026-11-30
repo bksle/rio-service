@@ -8,7 +8,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const app = express();
 const PORT = process.env.PORT || 8080;
 const API = 'https://discord.com/api/v9';
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) discord/1.0.9164 Chrome/124.0.6367.243 Electron/30.4.0 Safari/537.36';
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) discord/1.0.9267 Chrome/130.0.6723.117 Electron/33.2.1 Safari/537.36';
 
 app.use(express.json());
 app.use('/static', express.static(join(__dirname, 'static')));
@@ -581,11 +581,11 @@ app.get('/api/create-account-stream', async (req, res) => {
   });
   const send = (evt, data) => { res.write(`event: ${evt}\ndata: ${JSON.stringify(data)}\n\n`); };
 
-  const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.6367.243 Electron/30.4.0';
+  const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.6723.117 Electron/33.2.1';
   const SUPER = Buffer.from(JSON.stringify({
     os: 'Windows', browser: 'Discord Client', release_channel: 'stable',
-    client_version: '1.0.9164', os_version: '10.0.22631', os_arch: 'x64',
-    app_arch: 'x64', system_locale: 'en-US', client_build_number: 252528,
+    client_version: '1.0.9267', os_version: '10.0.26100', os_arch: 'x64',
+    app_arch: 'x64', system_locale: 'en-US', client_build_number: 679544,
   })).toString('base64');
 
   const year = 1998 + Math.floor(Math.random() * 7);
@@ -716,11 +716,11 @@ app.post('/api/create-account', async (req, res) => {
   const { username, display_name, password, email: userEmail } = req.body;
   if (!username || !password) return res.status(400).json({ error: 'اليوزرنيم والباسورد مطلوبين' });
 
-  const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.6367.243 Electron/30.4.0';
+  const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130.0.6723.117 Electron/33.2.1';
   const SUPER = Buffer.from(JSON.stringify({
     os: 'Windows', browser: 'Discord Client', release_channel: 'stable',
-    client_version: '1.0.9164', os_version: '10.0.22631', os_arch: 'x64',
-    app_arch: 'x64', system_locale: 'en-US', client_build_number: 252528,
+    client_version: '1.0.9267', os_version: '10.0.26100', os_arch: 'x64',
+    app_arch: 'x64', system_locale: 'en-US', client_build_number: 679544,
   })).toString('base64');
   const year = 1998 + Math.floor(Math.random() * 7);
   const month = String(1 + Math.floor(Math.random() * 12)).padStart(2, '0');
@@ -1244,6 +1244,59 @@ app.post('/api/create-invite', async (req, res) => {
     if (r.code) res.json({ success: true, invite: `https://discord.gg/${r.code}`, code: r.code });
     else res.json({ error: r.message || 'failed' });
   } catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ── DM CHANNELS ───────────────────────────────────────────────
+app.get('/api/dm-channels', async (req, res) => {
+  const acc = accounts.get(req.query.token);
+  if (!acc) return res.status(401).json({ error: 'غير متصل' });
+  try { res.json({ channels: await acc.getDMChannels() }); }
+  catch (e) { res.status(500).json({ error: e.message }); }
+});
+
+// ── DM PURGE (delete your own messages in a DM — safe with delays) ──
+app.post('/api/purge-dm', async (req, res) => {
+  const { token, channel_id, count } = req.body;
+  if (!token || !channel_id) return res.status(400).json({ error: 'مطلوب التوكن وايدي المحادثة' });
+  const headers = { Authorization: token, 'Content-Type': 'application/json', 'User-Agent': UA };
+  res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+  const send = (evt, data) => { res.write(`event: ${evt}\ndata: ${JSON.stringify(data)}\n\n`); };
+
+  try {
+    const me = await fetch(`${API}/users/@me`, { headers }).then(r => r.json());
+    const myId = me.id;
+    let deleted = 0, target = count || 50, before = null;
+    send('step', { msg: `جاري حذف رسائلك من المحادثة الخاصة (${target} رسالة)...` });
+
+    while (deleted < target) {
+      let url = `${API}/channels/${channel_id}/messages?limit=50`;
+      if (before) url += `&before=${before}`;
+      const msgs = await fetch(url, { headers }).then(r => r.json());
+      if (!Array.isArray(msgs) || msgs.length === 0) break;
+      before = msgs[msgs.length - 1].id;
+      const mine = msgs.filter(m => m.author.id === myId);
+      for (const m of mine) {
+        if (deleted >= target) break;
+        const dr = await fetch(`${API}/channels/${channel_id}/messages/${m.id}`, { method: 'DELETE', headers });
+        if (dr.status === 429) {
+          const d = await dr.json().catch(() => ({}));
+          const wait = (d.retry_after || 3) * 1000 + 500;
+          send('step', { msg: `⏳ Rate limit — انتظار ${Math.ceil(wait/1000)} ثانية...` });
+          await new Promise(w => setTimeout(w, wait));
+          await fetch(`${API}/channels/${channel_id}/messages/${m.id}`, { method: 'DELETE', headers });
+        }
+        deleted++;
+        if (deleted % 3 === 0) send('step', { msg: `حذفت ${deleted} رسالة...` });
+        // 1.5s delay between deletes — safe for DMs, avoids bans
+        await new Promise(w => setTimeout(w, 1500));
+      }
+      if (mine.length === 0 && msgs.length < 50) break;
+      // extra delay between fetch batches
+      await new Promise(w => setTimeout(w, 1000));
+    }
+    send('done', { msg: `تم حذف ${deleted} رسالة من الخاص`, deleted });
+  } catch (e) { send('error', { msg: e.message }); }
+  res.end();
 });
 
 // ── USER LOOKUP ────────────────────────────────────────────────

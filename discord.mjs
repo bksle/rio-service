@@ -3,13 +3,13 @@ import { GAME_LIBRARY, HOUSE_NAMES, BADGE_FLAGS, BADGE_NAMES, BADGE_CATALOG, BAD
 
 const API = 'https://discord.com/api/v9';
 const GATEWAY_URL = 'wss://gateway.discord.gg/?v=9&encoding=json';
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) discord/1.0.9164 Chrome/124.0.6367.243 Electron/30.4.0 Safari/537.36';
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) discord/1.0.9267 Chrome/130.0.6723.117 Electron/33.2.1 Safari/537.36';
 
 const SUPER_PROPS = Buffer.from(JSON.stringify({
   os: 'Windows', browser: 'Discord Client', release_channel: 'stable',
-  client_version: '1.0.9164', os_version: '10.0.22631', os_arch: 'x64',
+  client_version: '1.0.9267', os_version: '10.0.26100', os_arch: 'x64',
   app_arch: 'x64', system_locale: 'en-US',
-  client_build_number: 252528, client_event_source: null,
+  client_build_number: 679544, client_event_source: null,
 })).toString('base64');
 
 // ── REST ───────────────────────────────────────────────────────
@@ -81,6 +81,8 @@ class Gateway {
     this.currentGame = null; this._resolve = null; this._reject = null;
     this._dead = false;
     this.readyData = null; // full READY payload — contains quests, guilds, user settings etc
+    this._voicePinned = new Map();  // guildId -> { channelId, selfMute, selfDeaf }
+    this._voiceWsMap = new Map();   // guildId -> { ws, hbTimer }
   }
 
   connect() {
@@ -108,7 +110,96 @@ class Gateway {
       this.sessionId = m.d.session_id; this.connected = true;
       this.readyData = m.d; // save full READY payload for quests etc
       if (this._resolve) { this._resolve(m.d.user); this._resolve = null; }
+      // re-pin voice channels after reconnect
+      for (const [gid, pin] of this._voicePinned) {
+        setTimeout(() => this.voiceConnect(gid, pin.channelId, pin.selfMute, pin.selfDeaf), 2000);
+      }
     }
+    // Voice state tracking — detect kicks and auto-rejoin
+    if (m.op === 0 && m.t === 'VOICE_STATE_UPDATE') {
+      const d = m.d;
+      if (d.user_id === this.readyData?.user?.id) {
+        const pin = this._voicePinned.get(d.guild_id);
+        if (pin && !d.channel_id) {
+          // Got kicked from pinned channel — rejoin after short delay
+          setTimeout(() => {
+            if (this._voicePinned.has(d.guild_id)) {
+              this.voiceConnect(d.guild_id, pin.channelId, pin.selfMute, pin.selfDeaf);
+            }
+          }, 1500);
+        }
+      }
+    }
+    // Voice server update — connect to voice WS for persistent presence
+    if (m.op === 0 && m.t === 'VOICE_SERVER_UPDATE') {
+      this._connectVoiceWs(m.d);
+    }
+  }
+
+  _connectVoiceWs(d) {
+    const guildId = d.guild_id;
+    if (!this._voicePinned.has(guildId)) return;
+    const endpoint = d.endpoint;
+    const voiceToken = d.token;
+    if (!endpoint || !voiceToken) return;
+
+    // close existing voice ws
+    const existing = this._voiceWsMap.get(guildId);
+    if (existing) {
+      if (existing.hbTimer) clearInterval(existing.hbTimer);
+      try { existing.ws.close(); } catch {}
+      this._voiceWsMap.delete(guildId);
+    }
+
+    try {
+      const vws = new WebSocket(`wss://${endpoint}?v=7`);
+      const entry = { ws: vws, hbTimer: null };
+      this._voiceWsMap.set(guildId, entry);
+
+      vws.on('open', () => {
+        // voice identify (op 0)
+        vws.send(JSON.stringify({
+          op: 0,
+          d: {
+            server_id: guildId,
+            user_id: this.readyData?.user?.id,
+            session_id: this.sessionId,
+            token: voiceToken,
+          }
+        }));
+      });
+
+      vws.on('message', raw => {
+        try {
+          const msg = JSON.parse(raw.toString());
+          if (msg.op === 8) { // Hello — start heartbeat
+            const interval = msg.d?.heartbeat_interval || 13750;
+            entry.hbTimer = setInterval(() => {
+              try { vws.send(JSON.stringify({ op: 3, d: Date.now() })); } catch {}
+            }, interval * 0.75);
+          }
+          if (msg.op === 2) { // Ready — send speaking=0 to stay connected
+            vws.send(JSON.stringify({ op: 5, d: { speaking: 0, delay: 0, ssrc: msg.d?.ssrc || 1 } }));
+          }
+        } catch {}
+      });
+
+      vws.on('close', () => {
+        if (entry.hbTimer) clearInterval(entry.hbTimer);
+        this._voiceWsMap.delete(guildId);
+        // auto-reconnect: re-send op 4 to get a fresh VOICE_SERVER_UPDATE
+        if (this._voicePinned.has(guildId) && !this._dead) {
+          const pin = this._voicePinned.get(guildId);
+          setTimeout(() => {
+            if (this._voicePinned.has(guildId) && !this._dead) {
+              this.voiceConnect(guildId, pin.channelId, pin.selfMute, pin.selfDeaf);
+            }
+          }, 3000);
+        }
+      });
+
+      vws.on('error', () => {});
+    } catch {}
   }
 
   _identify() {
@@ -122,14 +213,14 @@ class Gateway {
         device: '',
         system_locale: 'en-US',
         browser_user_agent: UA,
-        browser_version: '30.4.0',
-        os_version: '10.0.22631',
+        browser_version: '33.2.1',
+        os_version: '10.0.26100',
         referrer: '',
         referring_domain: '',
         referrer_current: '',
         referring_domain_current: '',
         release_channel: 'stable',
-        client_build_number: 252528,
+        client_build_number: 679544,
         client_event_source: null,
         design_id: 0,
       },
@@ -807,22 +898,33 @@ export class DiscordAccount {
   }
 
   async voiceJoin(guildId, channelId, selfMute = true, selfDeaf = true) {
+    // Pin the voice channel — gateway handles auto-rejoin on kick + voice WS for persistence
+    this.gateway._voicePinned.set(guildId, { channelId, selfMute, selfDeaf });
     this.gateway.voiceConnect(guildId, channelId, selfMute, selfDeaf);
     this._voiceActive.set(guildId, { channelId, selfMute, selfDeaf });
 
-    // auto-rejoin every 5s in case of kick — fast reconnect
+    // backup timer: re-send op 4 every 60s as failsafe (gateway voice WS handles the real keep-alive)
     if (this._voiceTimers.has(guildId)) clearInterval(this._voiceTimers.get(guildId));
     this._voiceTimers.set(guildId, setInterval(() => {
       if (this._voiceActive.has(guildId)) {
         this.gateway.voiceConnect(guildId, channelId, selfMute, selfDeaf);
       }
-    }, 5_000));
+    }, 60_000));
 
-    this._log(`🔊 دخول فويس: ${channelId} (${selfMute ? 'صامت' : 'مفتوح'})`);
+    this._log(`🔊 دخول فويس (تثبيت): ${channelId} (${selfMute ? 'صامت' : 'مفتوح'})`);
     return { success: true, guild_id: guildId, channel_id: channelId };
   }
 
   async voiceLeave(guildId) {
+    // Unpin first so auto-rejoin doesn't fire
+    this.gateway._voicePinned.delete(guildId);
+    // Close voice WebSocket
+    const vwsEntry = this.gateway._voiceWsMap.get(guildId);
+    if (vwsEntry) {
+      if (vwsEntry.hbTimer) clearInterval(vwsEntry.hbTimer);
+      try { vwsEntry.ws.close(); } catch {}
+      this.gateway._voiceWsMap.delete(guildId);
+    }
     this.gateway.voiceDisconnect(guildId);
     this._voiceActive.delete(guildId);
     if (this._voiceTimers.has(guildId)) {
@@ -834,6 +936,14 @@ export class DiscordAccount {
   }
 
   async voiceLeaveAll() {
+    // Unpin all first
+    this.gateway._voicePinned.clear();
+    // Close all voice WebSockets
+    for (const [, entry] of this.gateway._voiceWsMap) {
+      if (entry.hbTimer) clearInterval(entry.hbTimer);
+      try { entry.ws.close(); } catch {}
+    }
+    this.gateway._voiceWsMap.clear();
     for (const gid of this._voiceActive.keys()) {
       this.gateway.voiceDisconnect(gid);
     }
@@ -1181,6 +1291,42 @@ export class DiscordAccount {
       list.push({ type: 'quest', quest_id: qid, status: 'running' });
     }
     return list;
+  }
+
+  // ══════════════════════════════════════════════════════════════
+  // DM CHANNELS
+  // ══════════════════════════════════════════════════════════════
+
+  async getDMChannels() {
+    const channels = await GET(this.token, '/users/@me/channels');
+    if (!Array.isArray(channels)) return [];
+    return channels
+      .filter(c => c.type === 1 || c.type === 3) // DM or group DM
+      .map(c => {
+        let name = 'Unknown';
+        if (c.type === 1 && c.recipients?.length > 0) {
+          const r = c.recipients[0];
+          name = r.global_name || r.username || 'Unknown';
+        } else if (c.type === 3) {
+          name = c.name || c.recipients?.map(r => r.global_name || r.username).join(', ') || 'Group DM';
+        }
+        return {
+          id: c.id,
+          type: c.type === 1 ? 'dm' : 'group',
+          name,
+          recipients: (c.recipients || []).map(r => ({
+            id: r.id, username: r.username, global_name: r.global_name,
+            avatar: r.avatar ? `https://cdn.discordapp.com/avatars/${r.id}/${r.avatar}.png` : null,
+          })),
+          last_message_id: c.last_message_id,
+        };
+      })
+      .sort((a, b) => {
+        // sort by last message (most recent first)
+        const aId = BigInt(a.last_message_id || '0');
+        const bId = BigInt(b.last_message_id || '0');
+        return bId > aId ? 1 : bId < aId ? -1 : 0;
+      });
   }
 
   // ══════════════════════════════════════════════════════════════
