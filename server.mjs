@@ -173,7 +173,7 @@ app.get('/api/badges', async (req, res) => {
 app.post('/api/session', async (req, res) => {
   const acc = accounts.get(req.body.token);
   if (!acc) return res.status(401).json({ error: 'غير متصل' });
-  res.json(await acc.startSession(req.body.game, req.body.duration || 30, !!req.body.streaming));
+  res.json(await acc.startSession(req.body.game, req.body.duration ?? 0, !!req.body.streaming));
 });
 
 app.post('/api/stop-session', async (req, res) => {
@@ -187,7 +187,7 @@ app.post('/api/stop-session', async (req, res) => {
 app.post('/api/stream', async (req, res) => {
   const acc = accounts.get(req.body.token);
   if (!acc) return res.status(401).json({ error: 'غير متصل' });
-  res.json(await acc.startStreamSession(req.body.game, req.body.duration || 60));
+  res.json(await acc.startStreamSession(req.body.game, req.body.duration ?? 0));
 });
 
 // ── voice pinning ──────────────────────────────────────────────
@@ -349,7 +349,7 @@ app.post('/api/go-live', async (req, res) => {
   const { guild_id, channel_id, duration } = req.body;
   if (!guild_id || !channel_id) return res.status(400).json({ error: 'السيرفر والقناة مطلوبين' });
   try {
-    const r = await acc.startGoLive(guild_id, channel_id, duration || 60);
+    const r = await acc.startGoLive(guild_id, channel_id, duration ?? 0);
     res.json(r);
   } catch (e) { res.status(500).json({ error: e.message }); }
 });

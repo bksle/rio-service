@@ -80,6 +80,8 @@ class Gateway {
     this.heartbeatTimer = null; this.connected = false;
     this.currentGame = null; this._resolve = null; this._reject = null;
     this._dead = false;
+    this._reconnecting = false; // guard against double-reconnect
+    this._hbAckTimer = null;    // heartbeat ACK timeout — force-close if no op11 in 15s
     this.readyData = null; // full READY payload — contains quests, guilds, user settings etc
     this._voicePinned = new Map();  // guildId -> { channelId, selfMute, selfDeaf }
     this._voiceWsMap = new Map();   // guildId -> { ws, hbTimer }
@@ -103,11 +105,30 @@ class Gateway {
 
   _onMsg(m) {
     if (m.s) this.seq = m.s;
-    if (m.op === 10) { this.heartbeatMs = m.d.heartbeat_interval; this._startHB(); this._identify(); }
-    if (m.op === 11) { /* ack */ }
+    if (m.op === 10) { this._reconnecting = false; this.heartbeatMs = m.d.heartbeat_interval; this._startHB(); this._identify(); }
+    if (m.op === 11) { // heartbeat ACK — clear the miss-timeout
+      if (this._hbAckTimer) { clearTimeout(this._hbAckTimer); this._hbAckTimer = null; }
+    }
     if (m.op === 1) this._hb();
     if (m.op === 7) this.ws.close();
     if (m.op === 9) { this.sessionId = null; this.seq = null; this._identify(); }
+    // RESUMED — Discord confirmed our resumed session, we're back online
+    if (m.op === 0 && m.t === 'RESUMED') {
+      this.connected = true;
+      // re-send pinned activity just to be safe (session was restored server-side, but extra safety)
+      if (this._pinnedActivity) {
+        setTimeout(() => {
+          if (this._pinnedActivity && this.ws?.readyState === WebSocket.OPEN) {
+            const st = this._userStatus || 'online';
+            this._send(3, { since: 0, activities: [this._pinnedActivity], status: st, afk: false });
+          }
+        }, 1500);
+      }
+      // re-pin voice if any
+      for (const [gid, pin] of this._voicePinned) {
+        setTimeout(() => this.voiceConnect(gid, pin.channelId, pin.selfMute, pin.selfDeaf), 2500);
+      }
+    }
     if (m.op === 0 && m.t === 'READY') {
       this.sessionId = m.d.session_id; this.connected = true;
       this.readyData = m.d; // save full READY payload for quests etc
@@ -255,25 +276,43 @@ class Gateway {
   }
 
   _send(op, d) { if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ op, d })); }
-  _hb() { this._send(1, this.seq); }
+  _hb() {
+    this._send(1, this.seq);
+    // If we don't get op11 (ACK) within 15 seconds, the connection is dead — force close to trigger reconnect
+    if (this._hbAckTimer) clearTimeout(this._hbAckTimer);
+    this._hbAckTimer = setTimeout(() => {
+      if (!this._dead) {
+        this._hbAckTimer = null;
+        try { this.ws?.terminate?.() || this.ws?.close(); } catch {}
+      }
+    }, 15000);
+  }
   _startHB() { this._stopHB(); this.heartbeatTimer = setInterval(() => this._hb(), this.heartbeatMs); }
-  _stopHB() { if (this.heartbeatTimer) { clearInterval(this.heartbeatTimer); this.heartbeatTimer = null; } }
+  _stopHB() {
+    if (this.heartbeatTimer) { clearInterval(this.heartbeatTimer); this.heartbeatTimer = null; }
+    if (this._hbAckTimer) { clearTimeout(this._hbAckTimer); this._hbAckTimer = null; }
+  }
 
   _reconnect() {
-    if (this._dead) return;
+    if (this._dead || this._reconnecting) return;
+    this._reconnecting = true;
     try {
       this.ws = new WebSocket(GATEWAY_URL, { headers: { 'User-Agent': UA } });
       this.ws.on('message', raw => {
         const m = JSON.parse(raw.toString());
         if (m.op === 10) {
+          this._reconnecting = false;
           this.heartbeatMs = m.d.heartbeat_interval; this._startHB();
           if (this.sessionId && this.seq) this._send(6, { token: this.token, session_id: this.sessionId, seq: this.seq });
           else this._identify();
         } else this._onMsg(m);
       });
-      this.ws.on('close', () => { this.connected = false; this._stopHB(); if (!this._dead) setTimeout(() => this._reconnect(), 10000); });
-      this.ws.on('error', () => {});
-    } catch { setTimeout(() => this._reconnect(), 10000); }
+      this.ws.on('close', () => {
+        this.connected = false; this._reconnecting = false; this._stopHB();
+        if (!this._dead) setTimeout(() => this._reconnect(), 10000);
+      });
+      this.ws.on('error', () => { this._reconnecting = false; });
+    } catch { this._reconnecting = false; setTimeout(() => this._reconnect(), 10000); }
   }
 
   setActivity(game, { streaming = false, type = 0, status = null } = {}) {
